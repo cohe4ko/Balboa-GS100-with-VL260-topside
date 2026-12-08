@@ -1,0 +1,231 @@
+# Home Assistant package: two-tariff schedule for the spa.
+# Night tariff (23:00-07:00): heat to "Spa High Temperature" (Comfort, e.g. 40 °C).
+# Day tariff: keep the set point at "Spa Low Temperature" (Economy, e.g. 34 °C) so the
+# heater element does not run on the expensive tariff. The tub is never switched off;
+# only if the ESP32 cannot lower the set point does the fallback cut power and notify.
+#
+# Install: put this file in config/packages/ and enable packages in configuration.yaml:
+#   homeassistant:
+#     packages: !include_dir_named packages
+#
+# Entity IDs assume the ESPHome device is named "esp32-spa" and the tub is powered
+# through a smart relay switch.spa_power (with power metering if you have one).
+# Adjust them, the times and notify.notify to your setup.
+
+input_boolean:
+  spa_day_bath:
+    name: "Spa: day bath"
+    icon: mdi:hot-tub
+
+script:
+  # Comfort: in the daytime turn on "day bath" (heats to High until 23:01), at night press Set High.
+  spa_comfort:
+    alias: Spa - Comfort (High)
+    icon: mdi:hot-tub
+    mode: single
+    sequence:
+      - if:
+          - condition: time
+            after: "06:55:00"
+            before: "23:01:00"
+        then:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.spa_day_bath
+        else:
+          - action: button.press
+            target:
+              entity_id: button.esp32_spa_set_spa_high
+
+  # Economy: turn off "day bath" and press Set Low (at night: until the next 23:01).
+  spa_economy:
+    alias: Spa - Economy (Low)
+    icon: mdi:leaf
+    mode: single
+    sequence:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.spa_day_bath
+      - action: button.press
+        target:
+          entity_id: button.esp32_spa_set_spa_low
+
+automation:
+  - id: spa_night_heat
+    alias: Spa night - heat to High
+    description: >-
+      23:01 (night tariff): turn off "day bath", power on (if the fallback cut it),
+      wait for the panel, press Set Spa High. Check the set point, up to 3 tries, else notify.
+    triggers:
+      - trigger: time
+        at: "23:01:00"
+    actions:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.spa_day_bath
+      - if:
+          - condition: state
+            entity_id: switch.spa_power
+            state: "off"
+        then:
+          - action: switch.turn_on
+            target:
+              entity_id: switch.spa_power
+      - wait_template: "{{ states('sensor.esp32_spa_spa_measured_temp') | is_number }}"
+        timeout:
+          minutes: 15
+        continue_on_timeout: true
+      - variables:
+          high: "{{ states('number.esp32_spa_spa_high_temperature') | float(40) }}"
+      - repeat:
+          sequence:
+            - action: button.press
+              target:
+                entity_id: button.esp32_spa_set_spa_high
+              continue_on_error: true
+            - wait_template: "{{ states('sensor.esp32_spa_spa_set_temp') | float(-100) >= high - 0.5 }}"
+              timeout:
+                seconds: 90
+              continue_on_timeout: true
+          until:
+            - condition: template
+              value_template: "{{ states('sensor.esp32_spa_spa_set_temp') | float(-100) >= high - 0.5 or repeat.index >= 3 }}"
+      - if:
+          - condition: template
+            value_template: "{{ states('sensor.esp32_spa_spa_set_temp') | float(-100) >= high - 0.5 }}"
+        then:
+          - action: logbook.log
+            data:
+              name: Spa
+              message: "night mode: set point {{ states('sensor.esp32_spa_spa_set_temp') }} °C"
+        else:
+          - action: notify.notify
+            continue_on_error: true
+            data:
+              message: >-
+                Spa: could not set {{ high | int }} °C at 23:01
+                (set point now: {{ states('sensor.esp32_spa_spa_set_temp') }}). Check the tub.
+    mode: single
+
+  - id: spa_day_setback
+    alias: Spa morning - lower to Low
+    description: >-
+      06:55: unless "day bath" is on, press Set Spa Low, up to 3 tries. If that fails
+      (ESP32 offline / panel not responding), fallback: cut power and notify; the night
+      automation powers it back on at 23:01.
+    triggers:
+      - trigger: time
+        at: "06:55:00"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.spa_day_bath
+        state: "off"
+      - condition: state
+        entity_id: switch.spa_power
+        state: "on"
+    actions:
+      - variables:
+          low: "{{ states('number.esp32_spa_spa_low_temperature') | float(34) }}"
+      - repeat:
+          sequence:
+            - action: button.press
+              target:
+                entity_id: button.esp32_spa_set_spa_low
+              continue_on_error: true
+            - wait_template: "{{ states('sensor.esp32_spa_spa_set_temp') | float(100) <= low + 1.5 }}"
+              timeout:
+                seconds: 120
+              continue_on_timeout: true
+          until:
+            - condition: template
+              value_template: "{{ states('sensor.esp32_spa_spa_set_temp') | float(100) <= low + 1.5 or repeat.index >= 3 }}"
+      - if:
+          - condition: template
+            value_template: "{{ states('sensor.esp32_spa_spa_set_temp') | float(100) <= low + 1.5 }}"
+        then:
+          - action: logbook.log
+            data:
+              name: Spa
+              message: "day mode: set point {{ states('sensor.esp32_spa_spa_set_temp') }} °C"
+        else:
+          - variables:
+              st: "{{ states('sensor.esp32_spa_spa_set_temp') }}"
+          - action: switch.turn_off
+            target:
+              entity_id: switch.spa_power
+          - action: notify.notify
+            continue_on_error: true
+            data:
+              message: >-
+                Spa: could not lower the set point at 06:55 (set: {{ st }}).
+                Fallback: power cut until 23:01.
+    mode: single
+
+  - id: spa_day_guard
+    alias: Spa day - keep Low
+    description: >-
+      Daytime (07:00-22:55) without "day bath": hourly, when "day bath" turns off, and when
+      the heater has run for 3 min - if the set point is above Low + 1.5 °C, press Set Spa Low.
+    triggers:
+      - trigger: time_pattern
+        minutes: "5"
+      - trigger: state
+        entity_id: input_boolean.spa_day_bath
+        to: "off"
+      - trigger: state
+        entity_id: binary_sensor.esp32_spa_spa_heater_status
+        to: "on"
+        for:
+          minutes: 3
+    conditions:
+      - condition: time
+        after: "07:00:00"
+        before: "22:55:00"
+      - condition: state
+        entity_id: input_boolean.spa_day_bath
+        state: "off"
+      - condition: state
+        entity_id: switch.spa_power
+        state: "on"
+      # The button state is "unknown" until first pressed, so only exclude "unavailable".
+      - condition: template
+        value_template: >-
+          {{ states('button.esp32_spa_set_spa_low') != 'unavailable' and
+             states('sensor.esp32_spa_spa_set_temp') | float(100) >
+             states('number.esp32_spa_spa_low_temperature') | float(34) + 1.5 }}
+    actions:
+      - action: logbook.log
+        data:
+          name: Spa
+          message: "daytime set point {{ states('sensor.esp32_spa_spa_set_temp') }} °C - back to Low"
+      - action: button.press
+        target:
+          entity_id: button.esp32_spa_set_spa_low
+    mode: single
+
+  - id: spa_day_bath_on
+    alias: Spa day bath - heat to High
+    description: Turning on "day bath" sets High. It is turned off automatically at 23:01.
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.spa_day_bath
+        to: "on"
+    actions:
+      - variables:
+          high: "{{ states('number.esp32_spa_spa_high_temperature') | float(40) }}"
+      - repeat:
+          sequence:
+            - action: button.press
+              target:
+                entity_id: button.esp32_spa_set_spa_high
+              continue_on_error: true
+            - wait_template: "{{ states('sensor.esp32_spa_spa_set_temp') | float(-100) >= high - 0.5 }}"
+              timeout:
+                seconds: 90
+              continue_on_timeout: true
+          until:
+            - condition: template
+              value_template: >-
+                {{ states('sensor.esp32_spa_spa_set_temp') | float(-100) >= high - 0.5
+                   or repeat.index >= 3 or is_state('input_boolean.spa_day_bath', 'off') }}
+    mode: restart

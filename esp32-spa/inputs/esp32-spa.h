@@ -74,6 +74,10 @@ class HotTubDisplaySensor : public esphome::Component, public esphome::sensor::S
   // Pump & light stability (derived from p4 bits)
   int8_t candidate_pump = -1; uint8_t stable_pump = 0;
   int8_t candidate_light = -1; uint8_t stable_light = 0;
+  // LOCAL 2026-12-08: real light indicator = p4 bit0 (upstream treated it as a checksum bit
+  // and dropped every frame while the light was on). Exposed as binary_sensor type "lamp".
+  int8_t candidate_lamp = -1; uint8_t stable_lamp = 0; int8_t last_lamp = -1;
+  esphome::binary_sensor::BinarySensor *lamp_sensor_ = nullptr;
 
   // Sensors for temperature readings
   esphome::sensor::Sensor *measured_temp_sensor_ = nullptr;
@@ -83,7 +87,7 @@ class HotTubDisplaySensor : public esphome::Component, public esphome::sensor::S
 
   // Binary sensors for discrete states
   esphome::binary_sensor::BinarySensor *heater_sensor_ = nullptr;  // derived from p1 bit5
-  esphome::binary_sensor::BinarySensor *pump_sensor_ = nullptr;    // derived from p4 bit0
+  esphome::binary_sensor::BinarySensor *pump_sensor_ = nullptr;    // derived from p4 bit2
   esphome::binary_sensor::BinarySensor *light_sensor_ = nullptr;   // derived from p4 bit1
 
   // Set to true when any valid 24-bit (p4-containing) frame is decoded; pump/light only published after this
@@ -104,6 +108,7 @@ class HotTubDisplaySensor : public esphome::Component, public esphome::sensor::S
   // Panels that do not implement mode selection treat every injected Light press
   // as a lighting colour/mode change, so the combo must be suppressed there.
   bool mode_control_enabled = true;
+  bool auto_refresh_enabled = false;  // LOCAL: 6h auto COOL press off
 
   // Spa mode text sensor and state
   esphome::text_sensor::TextSensor *spa_mode_text_sensor_ = nullptr;
@@ -114,6 +119,13 @@ class HotTubDisplaySensor : public esphome::Component, public esphome::sensor::S
 
   // Filter cycle text sensor and state (F + digit)
   esphome::text_sensor::TextSensor *filter_cycle_text_sensor_ = nullptr;
+  // LOCAL 2026-12-08: diagnostic raw status bits (p1 without digit segments + p4),
+  // published when a new combination is stable for RAW_STABLE frames, incl. frames
+  // that fail the "checksum" (those bits may carry undecoded indicators).
+  esphome::text_sensor::TextSensor *raw_status_text_sensor_ = nullptr;
+  uint16_t raw_candidate_ = 0xFFFF; uint8_t raw_stable_ = 0; uint16_t raw_published_ = 0xFFFF;
+  uint32_t raw_rejected_ = 0;
+  static constexpr uint8_t RAW_STABLE = 5;
   std::string last_filter_cycle_ = "";
   std::string candidate_filter_cycle_ = "";
   uint8_t stable_filter_cycle_ = 0;
@@ -151,11 +163,13 @@ class HotTubDisplaySensor : public esphome::Component, public esphome::sensor::S
   void set_error_text_sensor(esphome::text_sensor::TextSensor *s) { error_text_sensor_ = s; }
   void set_spa_mode_text_sensor(esphome::text_sensor::TextSensor *s) { spa_mode_text_sensor_ = s; }
   void set_filter_cycle_text_sensor(esphome::text_sensor::TextSensor *s) { filter_cycle_text_sensor_ = s; }
+  void set_raw_status_text_sensor(esphome::text_sensor::TextSensor *s) { raw_status_text_sensor_ = s; }
 
   // Binary sensor setters
   void set_heater_sensor(esphome::binary_sensor::BinarySensor *s) { heater_sensor_ = s; }
   void set_pump_sensor(esphome::binary_sensor::BinarySensor *s) { pump_sensor_ = s; }
   void set_light_sensor(esphome::binary_sensor::BinarySensor *s) { light_sensor_ = s; }
+  void set_lamp_sensor(esphome::binary_sensor::BinarySensor *s) { lamp_sensor_ = s; }
 
 
 
@@ -357,7 +371,9 @@ class HotTubDisplaySensor : public esphome::Component, public esphome::sensor::S
 
       // If the set-temp hasn't been captured for a while, run three COOL/LIGHTS combos to
       // capture the current mode and cycle it back to the original setting.
-      if ((now - last_set_sent_time_ms) >= SET_FORCE_INTERVAL_MS) {
+      // LOCAL CHANGE 2026-12-08: 6h auto COOL press disabled. On this RS101/VL panel a
+      // single Temp press may change the setpoint, so it lowered the set temp by itself.
+      if (auto_refresh_enabled && (now - last_set_sent_time_ms) >= SET_FORCE_INTERVAL_MS) {
         ESP_LOGI(TAG, "No set-temp captured for %ums — auto-pressing COOL to refresh set temp", static_cast<unsigned>(now - last_set_sent_time_ms));
         // A single Temp press only *displays* the set temperature; it never changes it.
         gpio_set_level((gpio_num_t)PIN_WRITE_BTN2, 1);
@@ -449,6 +465,7 @@ class HotTubDisplaySensor : public esphome::Component, public esphome::sensor::S
         if (heater_sensor_ && last_heater >= 0) { heater_sensor_->publish_state(static_cast<bool>(last_heater)); }
         if (seen_p4_ && pump_sensor_ && last_pump >= 0) { pump_sensor_->publish_state(static_cast<bool>(last_pump)); }
         if (seen_p4_ && light_sensor_ && last_light >= 0) { light_sensor_->publish_state(static_cast<bool>(last_light)); }
+        if (seen_p4_ && lamp_sensor_ && last_lamp >= 0) { lamp_sensor_->publish_state(static_cast<bool>(last_lamp)); }
         if (spa_mode_text_sensor_ && !last_mode_.empty()) { spa_mode_text_sensor_->publish_state(last_mode_); }
         if (filter_cycle_text_sensor_ && !last_filter_cycle_.empty()) { filter_cycle_text_sensor_->publish_state(last_filter_cycle_); }
 
@@ -469,8 +486,7 @@ class HotTubDisplaySensor : public esphome::Component, public esphome::sensor::S
       // Validate exactly like new frames
       const uint8_t checksum_mask = 0x4B;
       const uint8_t checksum_val  = 0x00;
-      if ((p1 & checksum_mask) != checksum_val ||
-          (hbits >= 24 && (p4 & 0x1) != 0)) {
+      if ((p1 & checksum_mask) != checksum_val) {  // LOCAL: p4 bit0 = light, not checksum
         ESP_LOGW(TAG, "Heartbeat: stored frame fails checksum (p1 masked=0x%02X, p4_lsb=0x%X, hbits=%u), not publishing",
                 static_cast<unsigned>(p1 & checksum_mask), static_cast<unsigned>(p4 & 0x1), static_cast<unsigned>(hbits));
         return;
@@ -497,6 +513,7 @@ class HotTubDisplaySensor : public esphome::Component, public esphome::sensor::S
       if (heater_sensor_) { heater_sensor_->publish_state(static_cast<bool>(heater_val)); last_heater = heater_val; }
       if (pump_sensor_) { last_pump = pump_val; if (seen_p4_) pump_sensor_->publish_state(static_cast<bool>(pump_val)); }
       if (light_sensor_) { last_light = light_val; if (seen_p4_) light_sensor_->publish_state(static_cast<bool>(light_val)); }
+      if (lamp_sensor_) { last_lamp = static_cast<int>(p4 & 0x1); if (seen_p4_) lamp_sensor_->publish_state(static_cast<bool>(last_lamp)); }
 
       // Decode char patterns for mode/error detection
       char c2_hb = decode_7seg_char(p2);
@@ -555,6 +572,25 @@ class HotTubDisplaySensor : public esphome::Component, public esphome::sensor::S
     uint8_t p3 = (value >> (nbits - 21)) & 0x7F;
     uint8_t p4 = (nbits >= 24) ? ((value >> (nbits - 24)) & 0x7) : 0;
 
+    // LOCAL: raw status diagnostics (before checksum, so rejected frames are visible too)
+    if (raw_status_text_sensor_ && nbits >= 24) {
+      bool bad = ((p1 & 0x4B) != 0);
+      if (bad) raw_rejected_++;
+      uint16_t st = (static_cast<uint16_t>(p1 & 0x4F) << 4) | p4;  // drop digit-1 segment bits 5,4
+      if (st == raw_candidate_) { if (raw_stable_ < 255) raw_stable_++; } else { raw_candidate_ = st; raw_stable_ = 1; }
+      if (raw_stable_ == RAW_STABLE && st != raw_published_) {
+        raw_published_ = st;
+        char buf[96];
+        snprintf(buf, sizeof(buf), "p1=%c%c%c%c%c%c%c p4=%c%c%c%s rej=%u",
+                 (p1 & 0x40) ? '1' : '0', (p1 & 0x20) ? 's' : '.', (p1 & 0x10) ? 's' : '.', (p1 & 0x08) ? '1' : '0',
+                 (p1 & 0x04) ? '1' : '0', (p1 & 0x02) ? '1' : '0', (p1 & 0x01) ? '1' : '0',
+                 (p4 & 0x4) ? '1' : '0', (p4 & 0x2) ? '1' : '0', (p4 & 0x1) ? '1' : '0',
+                 bad ? " BAD" : "", static_cast<unsigned>(raw_rejected_));
+        raw_status_text_sensor_->publish_state(buf);
+        ESP_LOGI(TAG, "Raw status: %s (raw=0x%06X)", buf, static_cast<unsigned>(value));
+      }
+    }
+
     // Verify p1 checksum (always applied)
     const uint8_t checksum_mask = 0x4B;  // 0b1001011 (mask bits 6,3,1,0 of p1)
     const uint8_t checksum_val  = 0x00;
@@ -565,7 +601,7 @@ class HotTubDisplaySensor : public esphome::Component, public esphome::sensor::S
       return;
     }
     // p4 LSB checksum only applies when the frame is long enough to include p4
-    if (nbits >= 24 && (p4 & 0x1) != 0) {
+    if (false && nbits >= 24 && (p4 & 0x1) != 0) {  // LOCAL: p4 bit0 is the light indicator, not a checksum
       ESP_LOGW(TAG, "Frame fails p4 checksum (p4_lsb=0x%X, nbits=%u), ignoring",
                 static_cast<unsigned>(p4 & 0x1), static_cast<unsigned>(nbits));
       last_frame_valid = false;
@@ -823,6 +859,12 @@ class HotTubDisplaySensor : public esphome::Component, public esphome::sensor::S
     int8_t cur_heater = static_cast<int8_t>((p1_bits >> 2) & 0x1);
     int8_t cur_pump = static_cast<int8_t>((p4 >> 2) & 0x1);
     int8_t cur_light = static_cast<int8_t>((p4 >> 1) & 0x1);
+    int8_t cur_lamp = static_cast<int8_t>(p4 & 0x1);
+    if (candidate_lamp == cur_lamp) { if (stable_lamp < 255) stable_lamp++; } else { candidate_lamp = cur_lamp; stable_lamp = 1; }
+    if (lamp_sensor_ && seen_p4_ && stable_lamp >= STABLE_THRESHOLD && candidate_lamp != last_lamp) {
+      last_lamp = candidate_lamp;
+      lamp_sensor_->publish_state(static_cast<bool>(last_lamp));
+    }
 
     // Update heater stability (existing)
     if (candidate_heater == cur_heater) { if (stable_heater < 255) stable_heater++; } else { candidate_heater = cur_heater; stable_heater = 1; }
